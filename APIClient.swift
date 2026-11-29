@@ -3,7 +3,8 @@ import Foundation
 // MARK: - Config
 
 enum APIConfig {
-    static let baseURL = "https://beauty-bot-44ou.onrender.com/api/v1"
+    static let host = "https://beauty.solvo-api.ru"
+    static let baseURL = host + "/api/v1"
     static let timeout: TimeInterval = 30
 }
 

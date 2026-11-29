@@ -340,7 +340,7 @@ final class ScheduleViewModel: ObservableObject {
     private func loadBookingLink() async {
         guard let response = try? await api.request(.getBookingLink, as: BookingLinkResponse.self) else { return }
         let slug = response.bookingLink.trimmingCharacters(in: .whitespacesAndNewlines)
-        bookingLink = slug.isEmpty ? "" : "https://beauty-bot-44ou.onrender.com/book/\(slug)"
+        bookingLink = slug.isEmpty ? "" : "\(APIConfig.host)/book/\(slug)"
     }
 
     private func loadDayCountsIfNeeded() async {

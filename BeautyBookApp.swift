@@ -71,7 +71,7 @@ struct BeautyPushRegistrar {
             print("[APNs] No JWT token in keychain, skipping device token registration")
             return
         }
-        let baseURL = "https://beauty-bot-44ou.onrender.com/api/v1"
+        let baseURL = APIConfig.baseURL
         guard let url = URL(string: baseURL + "/device/token") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"

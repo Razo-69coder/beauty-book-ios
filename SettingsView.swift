@@ -126,7 +126,7 @@ final class SettingsViewModel: ObservableObject {
 
     /// Полная рабочая ссылка — её копируем и отдаём в «Поделиться».
     var bookingLink: String {
-        bookingLinkSlug.isEmpty ? "" : "https://beauty-bot-44ou.onrender.com/book/\(bookingLinkSlug)"
+        bookingLinkSlug.isEmpty ? "" : "\(APIConfig.host)/book/\(bookingLinkSlug)"
     }
 
     /// Ссылка для отмены и переноса.
@@ -322,7 +322,7 @@ final class SettingsViewModel: ObservableObject {
     /// Часовой пояс — тот же PUT-запрос, что был раньше.
     func saveTimezone() async {
         guard let token = KeychainManager.shared.getToken(),
-              let url = URL(string: "https://beauty-bot-44ou.onrender.com/api/v1/masters/me/timezone") else {
+              let url = URL(string: APIConfig.baseURL + "/masters/me/timezone") else {
             reportFailure()
             return
         }
