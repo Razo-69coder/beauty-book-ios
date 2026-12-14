@@ -86,6 +86,7 @@ final class ScheduleViewModel: ObservableObject {
     @Published var workEnd = 20
     @Published var bookingLink = ""
     @Published var isLoading = false
+    @Published private(set) var scheduleError: String?
     @Published var selectedAppointment: Appointment? = nil
     @Published var showNewAppointment = false
     @Published var showNewNote = false
@@ -268,14 +269,26 @@ final class ScheduleViewModel: ObservableObject {
 
         async let appointmentResponse = api.request(.schedule(date: requestedDate), as: ScheduleResponse.self)
         async let notesResponse = api.request(.getNotes(date: requestedDate), as: PersonalNotesResponse.self)
-        let loadedAppointments = (try? await appointmentResponse)?.appointments
-            .filter { $0.status != .cancelled }
-            .sorted { $0.time < $1.time } ?? []
+        let loadedAppointments: [Appointment]
+        let errorMessage: String?
+        do {
+            loadedAppointments = try await appointmentResponse.appointments
+                .filter { $0.status != .cancelled }
+                .sorted { $0.time < $1.time }
+            errorMessage = nil
+        } catch let error as URLError {
+            loadedAppointments = []
+            errorMessage = "Ошибка сети iOS: \(error.code.rawValue)."
+        } catch {
+            loadedAppointments = []
+            errorMessage = error.localizedDescription
+        }
         let loadedNotes = (try? await notesResponse)?.notes.sorted { $0.time < $1.time } ?? []
 
         guard activeScheduleRequestID == requestID,
               dateString(selectedDate) == requestedDate,
               !Task.isCancelled else { return }
+        scheduleError = errorMessage
         appointments = loadedAppointments
         dayCounts[requestedDate] = loadedAppointments.count
         notes = loadedNotes
@@ -821,7 +834,23 @@ struct ScheduleView: View {
 
     private var dayContent: some View {
         ZStack {
-            loadedDayContent
+            if let error = vm.scheduleError, !vm.isLoading {
+                VStack(spacing: 8) {
+                    Text("Не удалось загрузить расписание")
+                        .font(.headline)
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundColor(theme.textSecondary)
+                    Button("Повторить") {
+                        Task { await vm.loadSelectedDayData() }
+                    }
+                }
+                .multilineTextAlignment(.center)
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                loadedDayContent
+            }
 
             if vm.isLoading {
                 Group {

@@ -16,6 +16,7 @@ enum NetworkError: LocalizedError {
     case decodingError(Error)
     case serverError(Int, String)
     case unauthorized
+    case connectionFailed(host: String, code: Int)
     case noConnection
 
     var errorDescription: String? {
@@ -25,6 +26,8 @@ enum NetworkError: LocalizedError {
         case .decodingError(let e):    return "Ошибка данных: \(e.localizedDescription)"
         case .serverError(let c, let m): return "Ошибка \(c): \(m)"
         case .unauthorized:            return "Требуется авторизация"
+        case .connectionFailed(let host, let code):
+            return "Не удалось подключиться к \(host). Код сетевой ошибки iOS: \(code)."
         case .noConnection:            return "Нет соединения с интернетом"
         }
     }
@@ -372,6 +375,11 @@ final class APIClient: ObservableObject {
         do {
             (data, response) = try await session.data(for: req)
         } catch let urlError as URLError {
+            if case .login = endpoint, !Task.isCancelled, urlError.code != .cancelled {
+                throw NetworkError.connectionFailed(
+                    host: req.url?.host ?? APIConfig.host, code: urlError.code.rawValue
+                )
+            }
             // Отмена задачи (переключение даты) — это не офлайн
             guard !Task.isCancelled, OFFIsOffline(urlError.code) else { throw urlError }
             // Есть сохранённый ответ — отдаём его, экран остаётся живым
@@ -381,6 +389,11 @@ final class APIClient: ObservableObject {
                 catch { throw NetworkError.decodingError(error) }
             }
             isOffline = true
+            if case .schedule = endpoint {
+                throw NetworkError.connectionFailed(
+                    host: req.url?.host ?? APIConfig.host, code: urlError.code.rawValue
+                )
+            }
             throw NetworkError.noConnection
         }
 
