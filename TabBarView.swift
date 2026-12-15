@@ -127,6 +127,14 @@ struct TabBarView: View {
             Text("Нет интернета — показываю сохранённые данные")
                 .font(.system(size: 13))
                 .fixedSize(horizontal: false, vertical: true)
+            if let diagnostic = OFFApi.offlineDiagnostic {
+                Text(diagnostic)
+                    .font(.system(size: 11))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !NMMonitor.isConnected {
+                Text("NWPath")
+                    .font(.system(size: 11))
+            }
             Spacer(minLength: 0)
         }
         .foregroundColor(theme.textPrimary)

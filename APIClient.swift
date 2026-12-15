@@ -354,6 +354,7 @@ final class APIClient: ObservableObject {
 
     /// Нет интернета и показываем сохранённые данные
     @Published private(set) var isOffline: Bool = false
+    @Published private(set) var offlineDiagnostic: String?
 
     private init() {
         let cfg = URLSessionConfiguration.default
@@ -384,11 +385,11 @@ final class APIClient: ObservableObject {
             guard !Task.isCancelled, OFFIsOffline(urlError.code) else { throw urlError }
             // Есть сохранённый ответ — отдаём его, экран остаётся живым
             if cacheable, let cached: Data = OFFReadCache(for: endpoint) {
-                isOffline = true
+                markOffline(endpoint.path, code: urlError.code, usedCache: true)
                 do { return try decoder.decode(T.self, from: cached) }
                 catch { throw NetworkError.decodingError(error) }
             }
-            isOffline = true
+            markOffline(endpoint.path, code: urlError.code, usedCache: false)
             if case .schedule = endpoint {
                 throw NetworkError.connectionFailed(
                     host: req.url?.host ?? APIConfig.host, code: urlError.code.rawValue
@@ -405,6 +406,7 @@ final class APIClient: ObservableObject {
             if cacheable {
                 OFFWriteCache(data, for: endpoint)
                 isOffline = false
+                offlineDiagnostic = nil
             }
             do { return try decoder.decode(T.self, from: data) }
             catch { throw NetworkError.decodingError(error) }
@@ -428,6 +430,13 @@ final class APIClient: ObservableObject {
             let msg = (try? decoder.decode(APIErrorResponse.self, from: data))?.detail ?? "Ошибка сервера"
             throw NetworkError.serverError(http.statusCode, msg)
         }
+    }
+
+    private func markOffline(_ path: String, code: URLError.Code, usedCache: Bool) {
+        let route = path.split(separator: "/").first ?? "API"
+        let cacheStatus = usedCache ? "из кеша" : "без кеша"
+        offlineDiagnostic = "/\(route) · iOS \(code.rawValue) · \(cacheStatus)"
+        isOffline = true
     }
 
     private func buildRequest(_ endpoint: Endpoint) throws -> URLRequest {
@@ -465,6 +474,7 @@ extension APIClient {
         guard let dir: URL = OFFCacheDirectory else { return }
         try? FileManager.default.removeItem(at: dir)
         isOffline = false
+        offlineDiagnostic = nil
     }
 }
 
@@ -643,7 +653,7 @@ extension APIClient {
             (responseData, response) = try await session.data(for: req)
         } catch let urlError as URLError {
             guard !Task.isCancelled, OFFIsOffline(urlError.code) else { throw urlError }
-            isOffline = true
+            markOffline("/clients/import-file", code: urlError.code, usedCache: false)
             throw NetworkError.noConnection
         }
 
@@ -653,6 +663,7 @@ extension APIClient {
 
         if 200...299 ~= http.statusCode {
             isOffline = false
+            offlineDiagnostic = nil
             do { return try decoder.decode(CIFileParseResponse.self, from: responseData) }
             catch { throw NetworkError.decodingError(error) }
         }
