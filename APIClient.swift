@@ -45,14 +45,17 @@ private final class LoginRequestTiming: NSObject, URLSessionTaskDelegate, @unche
                 guard let end else { return "\(name) pending" }
                 return "\(name) \(end.timeIntervalSince(start).formatted(.number.precision(.fractionLength(2))))s"
             }
-            result = [
+            var stages = [
                 stage("DNS", transaction.domainLookupStartDate, transaction.domainLookupEndDate),
                 stage("Connect", transaction.connectStartDate, transaction.connectEndDate),
                 stage("TLS", transaction.secureConnectionStartDate, transaction.secureConnectionEndDate),
                 stage("Send", transaction.requestStartDate, transaction.requestEndDate),
                 stage("Response", transaction.requestEndDate, transaction.responseStartDate),
-                transaction.isReusedConnection "Reused connection" : nil,
-            ].compactMap { $0 }.joined(separator: " ")
+            ]
+            if transaction.isReusedConnection {
+                stages.append("Reused connection")
+            }
+            result = stages.joined(separator: " ")
         } else {
             result = "URLSessionMetrics: no HTTP transaction"
         }
