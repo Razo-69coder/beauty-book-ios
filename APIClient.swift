@@ -16,7 +16,7 @@ enum NetworkError: LocalizedError {
     case decodingError(Error)
     case serverError(Int, String)
     case unauthorized
-    case connectionFailed(host: String, code: Int)
+    case connectionFailed(host: String, code: Int, timing: String? = nil)
     case noConnection
 
     var errorDescription: String? {
@@ -26,10 +26,45 @@ enum NetworkError: LocalizedError {
         case .decodingError(let e):    return "Ошибка данных: \(e.localizedDescription)"
         case .serverError(let c, let m): return "Ошибка \(c): \(m)"
         case .unauthorized:            return "Требуется авторизация"
-        case .connectionFailed(let host, let code):
-            return "Не удалось подключиться к \(host). Код сетевой ошибки iOS: \(code)."
+        case .connectionFailed(let host, let code, let timing):
+            return "Не удалось подключиться к \(host). Код сетевой ошибки iOS: \(code)." + (timing.map { "\n" + $0 } ?? "")
         case .noConnection:            return "Нет соединения с интернетом"
         }
+    }
+}
+
+private final class LoginRequestTiming: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var summary = "URLSessionMetrics unavailable"
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let result: String
+        if let transaction = metrics.transactionMetrics.last {
+            func stage(_ name: String, _ start: Date?, _ end: Date?) -> String {
+                guard let start else { return "\(name) ?" }
+                guard let end else { return "\(name) pending" }
+                return "\(name) \(end.timeIntervalSince(start).formatted(.number.precision(.fractionLength(2))))s"
+            }
+            result = [
+                stage("DNS", transaction.domainLookupStartDate, transaction.domainLookupEndDate),
+                stage("Connect", transaction.connectStartDate, transaction.connectEndDate),
+                stage("TLS", transaction.secureConnectionStartDate, transaction.secureConnectionEndDate),
+                stage("Send", transaction.requestStartDate, transaction.requestEndDate),
+                stage("Response", transaction.requestEndDate, transaction.responseStartDate),
+                transaction.isReusedConnection "Reused connection" : nil,
+            ].compactMap { $0 }.joined(separator: " ")
+        } else {
+            result = "URLSessionMetrics: no HTTP transaction"
+        }
+        lock.lock()
+        summary = result
+        lock.unlock()
+    }
+
+    func snapshot() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return summary
     }
 }
 
@@ -373,12 +408,20 @@ final class APIClient: ObservableObject {
 
         var data: Data
         var response: URLResponse
+        let loginTiming: LoginRequestTiming?
+        if case .login = endpoint {
+            loginTiming = LoginRequestTiming()
+        } else {
+            loginTiming = nil
+        }
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await session.data(for: req, delegate: loginTiming)
         } catch let urlError as URLError {
-            if case .login = endpoint, !Task.isCancelled, urlError.code != .cancelled {
+            if let loginTiming, !Task.isCancelled, urlError.code != .cancelled {
                 throw NetworkError.connectionFailed(
-                    host: req.url?.host ?? APIConfig.host, code: urlError.code.rawValue
+                    host: req.url?.host ?? APIConfig.host,
+                    code: urlError.code.rawValue,
+                    timing: loginTiming.snapshot()
                 )
             }
             // Отмена задачи (переключение даты) — это не офлайн
