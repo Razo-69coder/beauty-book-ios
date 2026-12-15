@@ -417,8 +417,25 @@ final class APIClient: ObservableObject {
         } else {
             loginTiming = nil
         }
+        var scheduleProbe: String?
         do {
-            (data, response) = try await session.data(for: req, delegate: loginTiming)
+            do {
+                (data, response) = try await session.data(for: req, delegate: loginTiming)
+            } catch let error as URLError {
+                guard case .schedule = endpoint, !Task.isCancelled else { throw error }
+                switch error.code {
+                case .notConnectedToInternet:
+                    scheduleProbe = try await probeAPI()
+                case .networkConnectionLost, .timedOut, .cannotConnectToHost:
+                    break
+                default:
+                    throw error
+                }
+                try await Task.sleep(for: .milliseconds(500))
+                var retry = req
+                retry.timeoutInterval = 8
+                (data, response) = try await session.data(for: retry)
+            }
         } catch let urlError as URLError {
             if let loginTiming, !Task.isCancelled, urlError.code != .cancelled {
                 throw NetworkError.connectionFailed(
@@ -431,14 +448,16 @@ final class APIClient: ObservableObject {
             guard !Task.isCancelled, OFFIsOffline(urlError.code) else { throw urlError }
             // Есть сохранённый ответ — отдаём его, экран остаётся живым
             if cacheable, let cached: Data = OFFReadCache(for: endpoint) {
-                markOffline(endpoint.path, code: urlError.code, usedCache: true)
+                markOffline(endpoint.path, error: urlError, usedCache: true, probe: scheduleProbe)
                 do { return try decoder.decode(T.self, from: cached) }
                 catch { throw NetworkError.decodingError(error) }
             }
-            markOffline(endpoint.path, code: urlError.code, usedCache: false)
+            markOffline(endpoint.path, error: urlError, usedCache: false, probe: scheduleProbe)
             if case .schedule = endpoint {
                 throw NetworkError.connectionFailed(
-                    host: req.url?.host ?? APIConfig.host, code: urlError.code.rawValue
+                    host: req.url?.host ?? APIConfig.host,
+                    code: urlError.code.rawValue,
+                    timing: scheduleProbe
                 )
             }
             throw NetworkError.noConnection
@@ -478,10 +497,33 @@ final class APIClient: ObservableObject {
         }
     }
 
-    private func markOffline(_ path: String, code: URLError.Code, usedCache: Bool) {
+    private func probeAPI() async throws -> String {
+        guard let url = URL(string: APIConfig.host + "/health") else { return "/health: invalid URL" }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return "/health: no HTTP response" }
+            return "/health: HTTP \(http.statusCode)"
+        } catch let error as URLError {
+            try Task.checkCancellation()
+            return "/health: iOS \(error.code.rawValue)"
+        } catch {
+            try Task.checkCancellation()
+            return "/health: failed"
+        }
+    }
+
+    private func markOffline(_ path: String, error: URLError, usedCache: Bool, probe: String? = nil) {
         let route = path.split(separator: "/").first ?? "API"
         let cacheStatus = usedCache ? "из кеша" : "без кеша"
-        offlineDiagnostic = "/\(route) · iOS \(code.rawValue) · \(cacheStatus)"
+        offlineDiagnostic = "/\(route) · iOS \(error.code.rawValue) · \(cacheStatus)"
+        if let reason = error.networkUnavailableReason {
+            offlineDiagnostic = (offlineDiagnostic ?? "") + " / reason: \(reason)"
+        }
+        if let probe {
+            offlineDiagnostic = (offlineDiagnostic ?? "") + " / " + probe
+        }
         isOffline = true
     }
 
@@ -699,7 +741,7 @@ extension APIClient {
             (responseData, response) = try await session.data(for: req)
         } catch let urlError as URLError {
             guard !Task.isCancelled, OFFIsOffline(urlError.code) else { throw urlError }
-            markOffline("/clients/import-file", code: urlError.code, usedCache: false)
+            markOffline("/clients/import-file", error: urlError, usedCache: false)
             throw NetworkError.noConnection
         }
 
