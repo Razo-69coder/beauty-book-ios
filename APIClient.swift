@@ -387,6 +387,7 @@ case .deleteClient, .cancelAppointment, .deleteService, .deleteAccount:
 final class APIClient: ObservableObject {
     static let shared = APIClient()
     private let session: URLSession
+    private let scheduleSession: URLSession
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
 
@@ -398,6 +399,12 @@ final class APIClient: ObservableObject {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = APIConfig.timeout
         session = URLSession(configuration: cfg)
+        let scheduleConfig = URLSessionConfiguration.default
+        scheduleConfig.waitsForConnectivity = true
+        scheduleConfig.timeoutIntervalForRequest = 8
+        scheduleConfig.timeoutIntervalForResource = 10
+        scheduleConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        scheduleSession = URLSession(configuration: scheduleConfig)
         decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         decoder.dateDecodingStrategy = .iso8601
@@ -407,6 +414,12 @@ final class APIClient: ObservableObject {
 
     func request<T: Decodable>(_ endpoint: Endpoint, as type: T.Type = T.self) async throws -> T {
         let req = try buildRequest(endpoint)
+        let requestSession: URLSession
+        if case .schedule = endpoint {
+            requestSession = scheduleSession
+        } else {
+            requestSession = session
+        }
         let cacheable: Bool = endpoint.OFFIsCacheable
 
         var data: Data
@@ -420,21 +433,18 @@ final class APIClient: ObservableObject {
         var scheduleProbe: String?
         do {
             do {
-                (data, response) = try await session.data(for: req, delegate: loginTiming)
+                (data, response) = try await requestSession.data(for: req, delegate: loginTiming)
             } catch let error as URLError {
                 guard case .schedule = endpoint, !Task.isCancelled else { throw error }
                 switch error.code {
-                case .notConnectedToInternet:
-                    scheduleProbe = try await probeAPI()
-                case .networkConnectionLost, .timedOut, .cannotConnectToHost:
+                case .notConnectedToInternet, .networkConnectionLost, .timedOut,
+                     .cannotConnectToHost, .cannotFindHost:
                     break
                 default:
                     throw error
                 }
                 try await Task.sleep(for: .milliseconds(500))
-                var retry = req
-                retry.timeoutInterval = 8
-                (data, response) = try await session.data(for: retry)
+                (data, response) = try await requestSession.data(for: req)
             }
         } catch let urlError as URLError {
             if let loginTiming, !Task.isCancelled, urlError.code != .cancelled {
@@ -447,10 +457,19 @@ final class APIClient: ObservableObject {
             // Отмена задачи (переключение даты) — это не офлайн
             guard !Task.isCancelled, OFFIsOffline(urlError.code) else { throw urlError }
             // Есть сохранённый ответ — отдаём его, экран остаётся живым
+            if case .schedule = endpoint {
+                scheduleProbe = try await probeAPI()
+            }
             if cacheable, let cached: Data = OFFReadCache(for: endpoint) {
-                markOffline(endpoint.path, error: urlError, usedCache: true, probe: scheduleProbe)
-                do { return try decoder.decode(T.self, from: cached) }
-                catch { throw NetworkError.decodingError(error) }
+                let cachedResult = try? decoder.decode(T.self, from: cached)
+                if let cachedResult {
+                    // An empty saved schedule cannot confirm that the day is still free.
+                    let savedSchedule = cachedResult as? ScheduleResponse
+                    if savedSchedule?.appointments.contains(where: { $0.status != .cancelled }) != false {
+                        markOffline(endpoint.path, error: urlError, usedCache: true, probe: scheduleProbe)
+                        return cachedResult
+                    }
+                }
             }
             markOffline(endpoint.path, error: urlError, usedCache: false, probe: scheduleProbe)
             if case .schedule = endpoint {
@@ -502,7 +521,7 @@ final class APIClient: ObservableObject {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
-            let (_, response) = try await session.data(for: request)
+            let (_, response) = try await scheduleSession.data(for: request)
             guard let http = response as? HTTPURLResponse else { return "/health: no HTTP response" }
             return "/health: HTTP \(http.statusCode)"
         } catch let error as URLError {
