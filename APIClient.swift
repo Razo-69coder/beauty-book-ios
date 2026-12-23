@@ -449,8 +449,21 @@ final class APIClient: ObservableObject {
                 default:
                     throw error
                 }
-                try await Task.sleep(for: .milliseconds(500))
-                (data, response) = try await requestSession.data(for: req, delegate: scheduleTiming)
+                guard let primaryURL = req.url,
+                      let primary = URLComponents(url: primaryURL, resolvingAgainstBaseURL: false),
+                      var backup = URLComponents(string: "https://solvo-beauty-diagnostics.vercel.app/api/schedule") else {
+                    throw error
+                }
+                backup.queryItems = primary.queryItems
+                guard let backupURL = backup.url else { throw error }
+                var backupRequest = req
+                backupRequest.url = backupURL
+                backupRequest.httpShouldHandleCookies = false
+                (data, response) = try await requestSession.data(for: backupRequest, delegate: scheduleTiming)
+                guard let http = response as? HTTPURLResponse,
+                      http.value(forHTTPHeaderField: "X-Solvo-Upstream") == "beauty" else {
+                    throw error
+                }
             }
         } catch let urlError as URLError {
             if let loginTiming, !Task.isCancelled, urlError.code != .cancelled {
