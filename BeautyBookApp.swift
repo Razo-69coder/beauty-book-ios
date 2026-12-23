@@ -79,7 +79,7 @@ struct BeautyPushRegistrar {
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.httpBody = "token=\(token)".data(using: .utf8)
         do {
-            let (_, response) = try await URLSession.shared.data(for: req)
+            let (_, response) = try await APIClient.shared.send(req)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             print("[APNs] Device token registration status: \(status)")
         } catch {

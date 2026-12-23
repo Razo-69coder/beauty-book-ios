@@ -388,6 +388,9 @@ final class APIClient: ObservableObject {
     static let shared = APIClient()
     private let session: URLSession
     private let scheduleSession: URLSession
+    private let backupHost = "solvo-beauty-diagnostics.vercel.app"
+    private let routeClock = ContinuousClock()
+    private var preferBackupUntil: ContinuousClock.Instant?
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
 
@@ -438,33 +441,7 @@ final class APIClient: ObservableObject {
         }
         var scheduleProbe: String?
         do {
-            do {
-                (data, response) = try await requestSession.data(for: req, delegate: loginTiming ?? scheduleTiming)
-            } catch let error as URLError {
-                guard case .schedule = endpoint, !Task.isCancelled else { throw error }
-                switch error.code {
-                case .notConnectedToInternet, .networkConnectionLost, .timedOut,
-                     .cannotConnectToHost, .cannotFindHost:
-                    break
-                default:
-                    throw error
-                }
-                guard let primaryURL = req.url,
-                      let primary = URLComponents(url: primaryURL, resolvingAgainstBaseURL: false),
-                      var backup = URLComponents(string: "https://solvo-beauty-diagnostics.vercel.app/api/schedule") else {
-                    throw error
-                }
-                backup.queryItems = primary.queryItems
-                guard let backupURL = backup.url else { throw error }
-                var backupRequest = req
-                backupRequest.url = backupURL
-                backupRequest.httpShouldHandleCookies = false
-                (data, response) = try await requestSession.data(for: backupRequest, delegate: scheduleTiming)
-                guard let http = response as? HTTPURLResponse,
-                      http.value(forHTTPHeaderField: "X-Solvo-Upstream") == "beauty" else {
-                    throw error
-                }
-            }
+            (data, response) = try await send(req, using: requestSession, timing: loginTiming ?? scheduleTiming)
         } catch let urlError as URLError {
             if let loginTiming, !Task.isCancelled, urlError.code != .cancelled {
                 throw NetworkError.connectionFailed(
@@ -534,6 +511,69 @@ final class APIClient: ObservableObject {
         default:
             let msg = (try? decoder.decode(APIErrorResponse.self, from: data))?.detail ?? "Ошибка сервера"
             throw NetworkError.serverError(http.statusCode, msg)
+        }
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        try await send(request, using: session, timing: nil)
+    }
+
+    private func send(
+        _ request: URLRequest,
+        using client: URLSession,
+        timing: APIRequestTiming?
+    ) async throws -> (Data, URLResponse) {
+        guard let url = request.url, url.scheme == "https",
+              url.host == URL(string: APIConfig.host)?.host,
+              url.path.hasPrefix("/api/v1/"),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw NetworkError.invalidURL
+        }
+        components.host = backupHost
+        guard let backupURL = components.url else { throw NetworkError.invalidURL }
+        var backup = request
+        backup.url = backupURL
+        backup.httpShouldHandleCookies = false
+        let prefersBackup = preferBackupUntil.map { routeClock.now < $0 } ?? false
+        let first = prefersBackup ? backup : request
+        let second = prefersBackup ? request : backup
+
+        // Choose a reachable route before sending operations that can change data.
+        guard request.httpMethod == "GET", url.path != "/api/v1/telegram-link-token" else {
+            for candidate in [first, second] {
+                if try await routeIsReachable(candidate) {
+                    return try await client.data(for: candidate, delegate: timing)
+                }
+            }
+            throw URLError(.cannotConnectToHost)
+        }
+
+        do {
+            return try await client.data(for: first, delegate: timing)
+        } catch let error as URLError {
+            guard !Task.isCancelled, OFFIsOffline(error.code) else { throw error }
+            let result = try await client.data(for: second, delegate: timing)
+            if let http = result.1 as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                preferBackupUntil = prefersBackup ? nil : routeClock.now.advanced(by: .seconds(120))
+            }
+            return result
+        }
+    }
+
+    private func routeIsReachable(_ candidate: URLRequest) async throws -> Bool {
+        guard let url = candidate.url,
+              let health = URL(string: "/health", relativeTo: url)?.absoluteURL else {
+            return false
+        }
+        var request = URLRequest(url: health, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        request.httpShouldHandleCookies = false
+        do {
+            let (body, response) = try await scheduleSession.data(for: request)
+            let status = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            return (response as? HTTPURLResponse)?.statusCode == 200 && status?["status"] as? String == "ok"
+        } catch {
+            try Task.checkCancellation()
+            return false
         }
     }
 
@@ -690,7 +730,7 @@ extension APIClient {
         if let token = KeychainManager.shared.getToken() {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await send(req)
         guard let http = response as? HTTPURLResponse else { throw NetworkError.noData }
         guard 200...299 ~= http.statusCode else { throw NetworkError.serverError(http.statusCode, "GET failed") }
         return data
@@ -706,7 +746,7 @@ extension APIClient {
         if let token = KeychainManager.shared.getToken() {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await send(req)
         guard let http = response as? HTTPURLResponse else { throw NetworkError.noData }
         guard 200...299 ~= http.statusCode else { throw NetworkError.serverError(http.statusCode, "POST failed") }
         return data
@@ -732,7 +772,7 @@ extension APIClient {
         if let token = KeychainManager.shared.getToken() {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let (_, response) = try await session.data(for: req)
+        let (_, response) = try await send(req)
         guard let http = response as? HTTPURLResponse, 200...299 ~= http.statusCode else {
             throw NetworkError.serverError(0, "DELETE custom slot failed")
         }
@@ -746,7 +786,7 @@ extension APIClient {
         if let token = KeychainManager.shared.getToken() {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await send(req)
         guard let http = response as? HTTPURLResponse else { throw NetworkError.noData }
         guard 200...299 ~= http.statusCode else { throw NetworkError.serverError(http.statusCode, "DELETE failed") }
         return data
@@ -779,7 +819,7 @@ extension APIClient {
 
         let (responseData, response): (Data, URLResponse)
         do {
-            (responseData, response) = try await session.data(for: req)
+            (responseData, response) = try await send(req)
         } catch let urlError as URLError {
             guard !Task.isCancelled, OFFIsOffline(urlError.code) else { throw urlError }
             markOffline("/clients/import-file", error: urlError, usedCache: false)

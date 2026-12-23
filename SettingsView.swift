@@ -332,7 +332,7 @@ final class SettingsViewModel: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONEncoder().encode(["timezone_offset": timezoneOffset])
         do {
-            let (_, response) = try await URLSession.shared.data(for: req)
+            let (_, response) = try await APIClient.shared.send(req)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 reportFailure()
                 return
