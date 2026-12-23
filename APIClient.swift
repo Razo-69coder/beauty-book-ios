@@ -33,7 +33,7 @@ enum NetworkError: LocalizedError {
     }
 }
 
-private final class LoginRequestTiming: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class APIRequestTiming: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var summary = "URLSessionMetrics unavailable"
 
@@ -424,16 +424,22 @@ final class APIClient: ObservableObject {
 
         var data: Data
         var response: URLResponse
-        let loginTiming: LoginRequestTiming?
+        let loginTiming: APIRequestTiming?
         if case .login = endpoint {
-            loginTiming = LoginRequestTiming()
+            loginTiming = APIRequestTiming()
         } else {
             loginTiming = nil
+        }
+        let scheduleTiming: APIRequestTiming?
+        if case .schedule = endpoint {
+            scheduleTiming = APIRequestTiming()
+        } else {
+            scheduleTiming = nil
         }
         var scheduleProbe: String?
         do {
             do {
-                (data, response) = try await requestSession.data(for: req, delegate: loginTiming)
+                (data, response) = try await requestSession.data(for: req, delegate: loginTiming ?? scheduleTiming)
             } catch let error as URLError {
                 guard case .schedule = endpoint, !Task.isCancelled else { throw error }
                 switch error.code {
@@ -444,7 +450,7 @@ final class APIClient: ObservableObject {
                     throw error
                 }
                 try await Task.sleep(for: .milliseconds(500))
-                (data, response) = try await requestSession.data(for: req)
+                (data, response) = try await requestSession.data(for: req, delegate: scheduleTiming)
             }
         } catch let urlError as URLError {
             if let loginTiming, !Task.isCancelled, urlError.code != .cancelled {
@@ -476,7 +482,9 @@ final class APIClient: ObservableObject {
                 throw NetworkError.connectionFailed(
                     host: req.url?.host ?? APIConfig.host,
                     code: urlError.code.rawValue,
-                    timing: scheduleProbe
+                    timing: [scheduleProbe, scheduleTiming?.snapshot(), urlError.networkUnavailableReason.map { String(describing: $0) }]
+                        .compactMap { $0 }
+                        .joined(separator: "\n")
                 )
             }
             throw NetworkError.noConnection
@@ -520,13 +528,14 @@ final class APIClient: ObservableObject {
         guard let url = URL(string: APIConfig.host + "/health") else { return "/health: invalid URL" }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let timing = APIRequestTiming()
         do {
-            let (_, response) = try await scheduleSession.data(for: request)
+            let (_, response) = try await scheduleSession.data(for: request, delegate: timing)
             guard let http = response as? HTTPURLResponse else { return "/health: no HTTP response" }
             return "/health: HTTP \(http.statusCode)"
         } catch let error as URLError {
             try Task.checkCancellation()
-            return "/health: iOS \(error.code.rawValue)"
+            return "/health: iOS \(error.code.rawValue) ? \(timing.snapshot())"
         } catch {
             try Task.checkCancellation()
             return "/health: failed"
